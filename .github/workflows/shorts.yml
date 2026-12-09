@@ -1,4 +1,4 @@
-name: Post Funny Short to Telegram
+name: Telegram Video Auto Poster
 
 on:
   schedule:
