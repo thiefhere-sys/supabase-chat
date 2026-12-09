@@ -1,101 +1,199 @@
-import asyncio
 import os
-import aiohttp
-from aiohttp import web
+import random
+import subprocess
+from urllib.parse import urljoin
+import requests
+from bs4 import BeautifulSoup
 
-# --- Web Server (For Railway / Render Health Checks) ---
-async def handle(request):
-    return web.Response(text="Bot Alive")
+TELEGRAM_CHANNELS = [
+    "Funcology",
+    "funny_videos_memes",
+    "Funny_Videos_Gifs",
+    "memes",
+    "viral_videos_channel",
+    "funny_shorts_hd",
+    "humor_memes",
+    "laughing_videos",
+    "short_funny_clips",
+    "fun_zone_memes",
+    "memes_comedy",
+    "funny1",
+    "funny_humors",
+    "DesiMemesOfficial",
+]
+
+OUTPUT_VIDEO = "single_viral_short.mp4"
+RAW_FILE = "raw_single.mp4"
+HISTORY_FILE = "uploaded_urls.txt"
+
+BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+TARGET_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
 
-async def run_server():
-    app = web.Application()
-    app.router.add_get("/", handle)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    port = int(os.getenv("PORT", 10000))
-    site = web.TCPSite(runner, "0.0.0.0", port)
-    await site.start()
-    print(f"🌐 Web server running on port {port}", flush=True)
-    return runner
+def get_uploaded_history():
+    """History file se bina token wale clean URLs load karta hai."""
+    if os.path.exists(HISTORY_FILE):
+        with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+            return {line.strip().split("?")[0] for line in f if line.strip()}
+    return set()
 
 
-# --- Telegram Meme Sender ---
-async def fetch_and_send_meme(session: aiohttp.ClientSession, bot_token: str, chat_id: str):
-    try:
-        async with session.get("https://meme-api.com/gimme", timeout=15) as response:
-            if response.status != 200:
-                print(f"⚠️ Failed to fetch meme from API (Status: {response.status})", flush=True)
-                return
+def save_to_history(video_url):
+    """Token ke bina clean URL ko history file me save karta hai."""
+    clean_url = video_url.split("?")[0]
+    with open(HISTORY_FILE, "a", encoding="utf-8") as f:
+        f.write(clean_url + "\n")
 
-            data = await response.json()
 
-            if data.get("nsfw"):
-                print("⚠️ NSFW meme skipped.", flush=True)
-                return
+def has_audio(input_file):
+    """FFprobe ka use karke check karta hai ki video file me audio stream hai ya nahi."""
+    cmd = [
+        "ffprobe", "-v", "error",
+        "-select_streams", "a:0",
+        "-show_entries", "stream=codec_type",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        input_file,
+    ]
+    result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    return "audio" in result.stdout
 
-            image_url = data.get("url")
-            title = data.get("title") or "Fresh Meme"
-            subreddit = data.get("subreddit")
 
-            if not image_url:
-                print("⚠️ Meme image URL not found.", flush=True)
-                return
+def process_to_916_fast(input_file, output_file):
+    """Audio check karke video ko 9:16 vertical format me compress karta hai."""
+    if not has_audio(input_file):
+        print("🔇 Is video me sound/audio nahi hai, isliye ise skip kiya ja raha hai.")
+        return False
 
-            caption = f"🔥 <b>{title}</b>"
-            if subreddit:
-                caption += f"\n📌 r/{subreddit}"
+    cmd = [
+        "ffmpeg", "-y",
+        "-i", input_file,
+        "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920",
+        "-c:v", "libx264",
+        "-preset", "ultrafast",
+        "-crf", "28",
+        "-c:a", "aac",
+        "-b:a", "128k",
+        output_file,
+    ]
+    result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
-            send_photo_url = f"https://api.telegram.org/bot{bot_token}/sendPhoto"
-            payload = {
-                "chat_id": chat_id,
-                "photo": image_url,
-                "caption": caption,
-                "parse_mode": "HTML",
-            }
+    if result.returncode != 0:
+        print("❌ FFmpeg processing error aayi.")
+        return False
 
-            async with session.post(send_photo_url, data=payload, timeout=20) as tg_res:
-                if tg_res.status == 200:
-                    print("✅ Auto meme posted to Telegram successfully!", flush=True)
+    return True
+
+
+def get_telegram_funny_video():
+    """Telegram web preview se unseen/fresh video URL scrape karta hai."""
+    history = get_uploaded_history()
+    channels = TELEGRAM_CHANNELS.copy()
+    random.shuffle(channels)
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+
+    for channel in channels:
+        offset = random.choice([0, 20, 50, 100, 150, 200])
+        page_url = f"https://t.me/s/{channel}?before={offset}" if offset > 0 else f"https://t.me/s/{channel}"
+
+        print(f"🔍 Searching @{channel} (offset: {offset})...")
+        try:
+            res = requests.get(page_url, headers=headers, timeout=10)
+            if res.status_code == 200:
+                soup = BeautifulSoup(res.text, "html.parser")
+                video_tags = soup.find_all("video")
+
+                video_urls = []
+                for v in video_tags:
+                    src = v.get("src")
+                    if src:
+                        full_url = urljoin(page_url, src)
+                        clean_url = full_url.split("?")[0]
+                        if clean_url not in history:
+                            video_urls.append(full_url)
+
+                if video_urls:
+                    selected_url = random.choice(video_urls)
+                    print(f"✅ Fresh Video mil gayi (@{channel}): {selected_url.split('?')[0]}...")
+                    return selected_url
                 else:
-                    err_text = await tg_res.text()
-                    print(f"❌ Telegram upload failed ({tg_res.status}): {err_text}", flush=True)
+                    print(f"⚠️ Channel @{channel} par koi unseen video nahi mili.")
+        except Exception as e:
+            print(f"⚠️ Channel @{channel} scrape karne me error: {e}")
+            continue
 
+    print("⚠️ Sabhi channels ki videos duplicate hain ya nahi mili.")
+    return None
+
+
+def send_video_to_telegram(video_path):
+    """Processed video ko Telegram Bot API se send karta hai."""
+    if not BOT_TOKEN or not TARGET_CHAT_ID:
+        print("❌ Error: TELEGRAM_BOT_TOKEN ya TELEGRAM_CHAT_ID missing hai!")
+        return False
+
+    print("📤 Telegram channel par upload ho raha hai...")
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendVideo"
+    caption_text = "🔥 New Viral Short!\n\n#shorts #viral #trending #funny #memes"
+
+    try:
+        with open(video_path, "rb") as video_file:
+            payload = {"chat_id": TARGET_CHAT_ID, "caption": caption_text}
+            files = {"video": video_file}
+            res = requests.post(url, data=payload, files=files, timeout=60)
+
+        if res.status_code == 200:
+            print("✅ Telegram par successfully upload ho gaya!")
+            return True
+        else:
+            print(f"❌ Upload failed (Status Code {res.status_code}): {res.text}")
+            return False
     except Exception as e:
-        print(f"❌ Error in fetch_and_send_meme: {e}", flush=True)
+        print(f"❌ Telegram upload me exception aaya: {e}")
+        return False
 
 
-# --- Auto Meme Loop (Har 3 ghante mein) ---
-# Agar minutes mein karna ho toh interval_seconds = 30 * 60 kar dein
-async def auto_meme_loop(bot_token: str, chat_id: str, interval_seconds: int = 3 * 60 * 60):
-    print("🤖 TELEGRAM MEME BOT IS ONLINE!", flush=True)
-    async with aiohttp.ClientSession() as session:
-        while True:
-            await fetch_and_send_meme(session, bot_token, chat_id)
-            await asyncio.sleep(interval_seconds)
+def main():
+    video_url = get_telegram_funny_video()
 
-
-async def main():
-    bot_token = os.getenv("TELEGRAM_BOT_TOKEN")
-    chat_id = os.getenv("TELEGRAM_CHAT_ID")
-
-    if not bot_token or not chat_id:
-        print("❌ TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is missing!", flush=True)
+    if not video_url:
+        print("⏭️ Upload skipped: Koi nayi video available nahi thi.")
         return
 
-    runner = None
+    print("⬇️ Video download ho rahi hai...")
     try:
-        runner = await run_server()
-        await auto_meme_loop(bot_token, chat_id, interval_seconds=3 * 60 * 60)
+        r = requests.get(video_url, headers={"User-Agent": "Mozilla/5.0"}, stream=True, timeout=30)
+        if r.status_code == 200:
+            with open(RAW_FILE, "wb") as f:
+                for chunk in r.iter_content(chunk_size=1024 * 1024):
+                    if chunk:
+                        f.write(chunk)
+
+            if os.path.exists(RAW_FILE) and os.path.getsize(RAW_FILE) > 0:
+                print("⚡ Sound check aur 9:16 vertical video conversion ho raha hai...")
+                if not has_audio(RAW_FILE):
+                    print("🔇 Silent video skip ki gayi; history me save kar rahe hain.")
+                    save_to_history(video_url)
+                    return
+
+                success = process_to_916_fast(RAW_FILE, OUTPUT_VIDEO)
+                if success and os.path.exists(OUTPUT_VIDEO):
+                    uploaded = send_video_to_telegram(OUTPUT_VIDEO)
+                    if uploaded:
+                        save_to_history(video_url)
+                else:
+                    print("❌ FFmpeg processing fail ho gayi, isliye skip kar diya gaya.")
+            else:
+                print("❌ Downloaded file empty hai.")
+        else:
+            print(f"❌ Download failed (HTTP Status: {r.status_code})")
+
     except Exception as e:
-        print(f"❌ Error occurred: {e}", flush=True)
+        print(f"❌ Error aaya: {e}")
     finally:
-        if runner:
-            await runner.cleanup()
+        for temp_file in (OUTPUT_VIDEO, RAW_FILE):
+            if os.path.exists(temp_file):
+                os.remove(temp_file)
 
 
 if __name__ == "__main__":
-    try:
-        asyncio.run(main())
-    except KeyboardInterrupt:
-        pass
+    main()
